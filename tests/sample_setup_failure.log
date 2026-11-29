@@ -1,0 +1,31 @@
+Operating System version: 6.2.9200 . Platform ID: 2
+Running 32-bit setup on a 64-bit operating system.
+Command line: "D:\Office2010\setup.exe"
+Catalyst execution began: 11/29/2026 05:10:58.
+Unable to set a system restore point. Error: SystemRestore : error : Couldn't set the beginning of the restore point for Product: [Microsoft Office Professional Plus 2010]. ErrorCode: 0(0x0).
+Error: OptionDependency: Indirect dependencies are not supported. Option WISPHidden has a lead WISPFiles which also has 1 leads.
+Executing chained package: OfficeMUI.en-us
+Executing chained package: OfficeMUISet.en-us
+Executing chained package: PowerPointMUI.en-us
+Executing chained package: ExcelMUI.en-us
+Executing chained package: GrooveMUI.en-us
+Executing chained package: OutlookMUI.en-us
+Executing chained package: Office64MUI.en-us
+Executing chained package: Office64MUISet.en-us
+Executing chained package: Proof.es-es
+Executing chained package: Proof.fr-fr
+Executing chained package: Proof.en-us
+Executing chained package: Proofing.en-us
+Executing chained package: OneNoteMUI.en-us
+Executing chained package: InfoPathMUI.en-us
+Executing chained package: AccessMUI.en-us
+Executing chained package: AccessMUISet.en-us
+Executing chained package: RosebudMUI.en-us
+Executing chained package: PublisherMUI.en-us
+Executing chained package: WordMUI.en-us
+Executing chained package: Office64WW
+Error: Failed to install product: C:\MSOCache\All Users\{90140000-0011-0000-0000-0000000FF1CE}-C\Office64WW.msi ErrorCode: 1603(0x643).
+Rolling back chain
+Error: Failed to configure: {90140000-001B-0409-0000-0000000FF1CE} ErrorCode: 1603(0x643).
+Error: Failed to configure: {90140000-0019-0409-0000-0000000FF1CE} ErrorCode: 1603(0x643).
+Catalyst execution finished: 11/29/2026 05:16:03.  Return code: 1603.
