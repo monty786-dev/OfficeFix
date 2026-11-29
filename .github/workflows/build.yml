@@ -1,0 +1,42 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write   # needed only to attach the .exe files to a Release on tag pushes
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MinGW-w64 cross compilers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends make gcc-mingw-w64-x86-64 gcc-mingw-w64-i686
+
+      - name: Unit tests (log analyzer, runs natively)
+        run: make test
+
+      - name: Build Windows executables
+        run: make all
+
+      - name: Show result
+        run: ls -l dist/ && file dist/*.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OfficeHelper
+          path: dist/*.exe
+
+      - name: Attach to GitHub Release (tags like v1.0.0)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.exe
