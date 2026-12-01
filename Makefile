@@ -7,7 +7,7 @@ CC      ?= gcc
 CC64    ?= x86_64-w64-mingw32-gcc
 CC32    ?= i686-w64-mingw32-gcc
 CFLAGS  ?= -O2 -Wall -Wextra
-WINLIBS  = -lcomdlg32 -ladvapi32 -luser32 -lkernel32
+WINLIBS  = -lcomdlg32 -ladvapi32 -luser32 -lgdi32 -lkernel32
 WINFLAGS = -mwindows -static -s
 SRC      = src/main.c src/log_analyzer.c
 
