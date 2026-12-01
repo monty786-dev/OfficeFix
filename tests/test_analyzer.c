@@ -44,6 +44,15 @@ int main(int argc, char **argv)
     format_summary(&s, text, sizeof text);
     CHECK(strstr(text, "NOT RECORDED") != NULL);
     CHECK(strstr(text, "Office64WW") != NULL);
+    /* statistics + captured package command line (numbers taken from the real log) */
+    CHECK(s.msi_actions_ok == 199 && s.msi_actions_skipped == 4 && s.msi_actions_failed == 0);
+    CHECK(s.install_finalize_seen == 0);
+    CHECK(strstr(s.failed_pkg_file, "Office64WW.msi") != NULL);
+    CHECK(strncmp(s.failed_pkg_cmdline, "ADDLOCAL=WordXmlEditVerb64", 26) == 0);
+    CHECK(strstr(s.failed_pkg_cmdline, " REMOVE=") != NULL);
+    CHECK(strstr(s.failed_pkg_cmdline, "TRANSFORMS=") != NULL);
+    CHECK(strstr(s.failed_pkg_cmdline, "SLD_DPID=\"XXXX") != NULL);   /* licensing blob was redacted in the sample */
+    CHECK(strstr(text, "SLD_") == NULL && strstr(text, "ADDLOCAL") == NULL); /* summary never prints the command line */
 
     /* 2. a log that does carry the failing action (verbose MSI detail) */
     write_file("build/verbose.log",
@@ -78,6 +87,72 @@ int main(int argc, char **argv)
     format_summary(&s, text, 8);                    /* must not overflow */
     CHECK(strlen(text) < 8);
 
+    /* 5b. verbose msiexec log (SYNTHETIC lines in the standard Windows Installer format) */
+    {
+        MsiLogSummary m;
+        write_file("build/msi_verbose.log",
+            "=== Verbose logging started: 11/29/2026  5:15:01 ===\r\n"
+            "Action start 5:15:01: INSTALL.\r\n"
+            "Action ended 5:15:02: CostFinalize. Return value 1.\r\n"
+            "Action start 5:15:03: InstallOSppMof.x64.\r\n"
+            "CustomAction InstallOSppMof.x64 returned actual error code 1603 (note this may not be accurate)\r\n"
+            "Action ended 5:15:03: InstallOSppMof.x64. Return value 3.\r\n"
+            "Error 1721. There is a problem with this Windows Installer package.\r\n"
+            "Action ended 5:15:03: INSTALL. Return value 3.\r\n"
+            "Property(S): SLD_DPID = SECRETBLOB1234\r\n"
+            "MSI (s): Windows Installer installed the product. Installation success or error status: 1603.\r\n");
+        CHECK(analyze_msi_log("build/msi_verbose.log", &m) == 1);
+        CHECK(strcmp(m.failing_action, "InstallOSppMof.x64") == 0);
+        CHECK(strstr(m.custom_action_error, "actual error code 1603") != NULL);
+        CHECK(strstr(m.error_line, "Error 1721") != NULL);
+        CHECK(m.final_status == 1603 && m.actions_ok == 1 && m.install_finalize_seen == 0);
+        CHECK(strstr(m.context, "InstallOSppMof.x64") != NULL);
+        CHECK(strstr(m.tail, "status: 1603") != NULL);
+        format_msi_summary(&m, text, sizeof text);
+        CHECK(strstr(text, "FAILING ACTION  : InstallOSppMof.x64") != NULL);
+
+        /* UTF-16LE log (BOM + NUL bytes) must still be readable */
+        {
+            const char *ascii = "Action ended 5:15:01: X. Return value 1.\n";
+            FILE *f = fopen("build/msi_u16.log", "wb");
+            size_t i;
+            fputc(0xFF, f); fputc(0xFE, f);
+            for (i = 0; ascii[i]; i++) { fputc(ascii[i], f); fputc(0, f); }
+            fclose(f);
+            CHECK(analyze_msi_log("build/msi_u16.log", &m) == 1 && m.actions_ok == 1);
+        }
+        CHECK(analyze_msi_log("build/missing.log", &m) == 0);
+    }
+
+    /* 5c. editing the captured command line for the replay (real Office64WW line from the sample) */
+    {
+        static char cmd[16384];
+        char val[300];
+        CHECK(analyze_setup_log(sample, &s) == 1);
+        snprintf(cmd, sizeof cmd, "%s", s.failed_pkg_cmdline);
+        CHECK(cmdline_get_quoted(cmd, "TRANSFORMS", val, sizeof val) == 1);
+        CHECK(strstr(val, "ShellUI.MST") != NULL);
+        CHECK(cmdline_get_quoted(cmd, "SETUPINTLDLLDIRECTORY", val, sizeof val) == 1);
+        CHECK(strstr(val, "Setup00000688") != NULL);
+        {   size_t before = strlen(cmd);
+            cmdline_strip_property(cmd, "SETUPINTLDLLDIRECTORY");
+            CHECK(strstr(cmd, "SETUPINTLDLLDIRECTORY") == NULL);
+            CHECK(strlen(cmd) < before);
+            CHECK(strstr(cmd, "SETUPEXEINSTALLUILANGUAGE=1033 ARPSYSTEMCOMPONENT=1") != NULL);  /* neighbours intact */
+            cmdline_strip_property(cmd, "TRANSFORMS");
+            CHECK(strstr(cmd, "TRANSFORMS") == NULL);
+            CHECK(strlen(cmd) > 100 && strstr(cmd, "ALLUSERS=\"1\"") != NULL);
+            CHECK(strncmp(cmd, "ADDLOCAL=WordXmlEditVerb64", 26) == 0);
+        }
+        { char t[] = "A=1 XTRANSFORMS=\"keep\" TRANSFORMS=\"drop me\" B=2";
+          cmdline_strip_property(t, "TRANSFORMS");
+          CHECK(strcmp(t, "A=1 XTRANSFORMS=\"keep\" B=2") == 0); }
+        { char t[] = "A=1 REBOOT=ReallySuppress B=2";
+          cmdline_strip_property(t, "REBOOT");
+          CHECK(strcmp(t, "A=1 B=2") == 0); }
+        CHECK(cmdline_get_quoted("A=1", "TRANSFORMS", val, sizeof val) == 0);
+    }
+
     /* 6. error-code table */
     CHECK(strstr(explain_msi_error(1603), "ERROR_INSTALL_FAILURE") != NULL);
     CHECK(strstr(explain_msi_error(1618), "another installation") != NULL);
@@ -91,6 +166,16 @@ int main(int argc, char **argv)
         char e[] = "x ABCDE-ABCDE-ABCDE-ABCDE-ABCDEF y\n";      /* 6 chars in last group: not a key */
         redact_product_keys(a); redact_product_keys(b); redact_product_keys(c);
         redact_product_keys(d); redact_product_keys(e);
+        {
+            char q[] = "ARPENTRY=1 SLD_PID=\"11111-222-3333333-44444\" SLD_DPID=\"SECRETBLOB+/=abc\" SLD_PKU=\"1\" SLD_LICENSETYPE=\"2\" X=1";
+            char r[] = "MSI(INFO): 'Property(S): SLD_DPID = SECRETBLOB+/=abc'";
+            char t[] = "SLD_PIDEXTRA=\"keepme\" SLD_OEMPIDKEY=\"0\"";
+            redact_product_keys(q); redact_product_keys(r); redact_product_keys(t);
+            CHECK(strstr(q, "SECRETBLOB") == NULL && strstr(q, "11111-222") == NULL);
+            CHECK(strstr(q, "SLD_LICENSETYPE=\"2\"") != NULL && strstr(q, " X=1") != NULL);  /* neighbours untouched */
+            CHECK(strstr(r, "SECRETBLOB") == NULL && r[strlen(r) - 1] == '\'');                /* closing quote kept */
+            CHECK(strstr(t, "keepme") != NULL && strstr(t, "SLD_OEMPIDKEY=\"0\"") != NULL);   /* other names untouched */
+        }
         CHECK(strstr(a, "ABCDE") == NULL && strstr(a, "XXXXXXXXXXXXXXXXXXXXXXXXX") != NULL);
         CHECK(strstr(b, "AAAAA") == NULL && strstr(b, "XXXXX-XXXXX-XXXXX-XXXXX-XXXXX") != NULL);
         CHECK(strstr(c, "Skipping PidKey view.") != NULL && strstr(c, "XXXX") == NULL);
