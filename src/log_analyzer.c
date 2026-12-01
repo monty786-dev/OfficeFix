@@ -95,7 +95,9 @@ int analyze_setup_log(const char *path, SetupLogSummary *s)
 {
     static char line[LINEBUF];
     char cur[128] = "";
+    static char cur_file[260], cur_cmd[16384];
     int  started = 0, continuation = 0;
+    cur_file[0] = cur_cmd[0] = '\0';
     FILE *f;
 
     memset(s, 0, sizeof *s);
@@ -119,6 +121,14 @@ int analyze_setup_log(const char *path, SetupLogSummary *s)
         } else if (starts(line, "Executing chained package: ")) {
             put(cur, sizeof cur, line + LEN("Executing chained package: "));
             started++;
+            if (!s->failed_msi[0]) {          /* statistics describe the package that fails */
+                s->msi_actions_ok = s->msi_actions_skipped = s->msi_actions_failed = 0;
+                s->install_finalize_seen = 0;
+            }
+        } else if (starts(line, "    File: ")) {
+            put(cur_file, sizeof cur_file, line + LEN("    File: "));
+        } else if (starts(line, "    Command Line: ")) {
+            put(cur_cmd, sizeof cur_cmd, line + LEN("    Command Line: "));
         } else if (starts(line, "Rolling back chain")) {
             s->rollback = 1;
         } else if (starts(line, "Unable to set a system restore point")) {
@@ -132,6 +142,8 @@ int analyze_setup_log(const char *path, SetupLogSummary *s)
                 if (!s->failed_msi[0] && strstr(line, "Failed to install product: ")) {
                     parse_failed_install(line, s);
                     put(s->failed_package, sizeof s->failed_package, cur);
+                    put(s->failed_pkg_file, sizeof s->failed_pkg_file, cur_file);
+                    put(s->failed_pkg_cmdline, sizeof s->failed_pkg_cmdline, cur_cmd);
                     s->packages_before_failure = started > 0 ? started - 1 : 0;
                 }
             }
@@ -139,13 +151,18 @@ int analyze_setup_log(const char *path, SetupLogSummary *s)
             const char *rc = strstr(line, "Return code: ");
             s->finished = 1;
             if (rc) s->return_code = strtol(rc + LEN("Return code: "), NULL, 10);
-        } else if (!s->failing_action[0] && strstr(line, "Action ended ")) {
-            parse_failing_action(line, s);
+        } else if (!s->failed_msi[0] && strstr(line, "Action ended ")) {
+            if (strstr(line, "Return value 1."))      s->msi_actions_ok++;
+            else if (strstr(line, "Return value 0.")) s->msi_actions_skipped++;
+            else if (strstr(line, "Return value 3.")) s->msi_actions_failed++;
+            if (strstr(line, ": InstallFinalize.")) s->install_finalize_seen = 1;
+            if (!s->failing_action[0]) parse_failing_action(line, s);
         }
     }
     fclose(f);
     return 1;
 }
+
 
 const char *explain_msi_error(long code)
 {
@@ -192,6 +209,32 @@ void redact_product_keys(char *line)
         if (k - j >= 20)
             for (; j < k; j++)
                 if (isalnum((unsigned char)line[j])) line[j] = 'X';
+    }
+
+    /* 1b. licensing properties:  NAME="value"   or   NAME = value   (value runs to " or ' or space) */
+    {
+        static const char *names[] = { "SLD_DPID", "SLD_PID", "SLD_PKU", NULL };
+        int ni;
+        for (ni = 0; names[ni]; ni++) {
+            size_t nl = strlen(names[ni]);
+            for (i = 0; line[i]; i++) {
+                if (strncmp(line + i, names[ni], nl) != 0) continue;
+                j = i + nl;
+                if (isalnum((unsigned char)line[j]) || line[j] == '_') continue;   /* longer name */
+                while (line[j] == ' ') j++;
+                if (line[j] != '=') continue;
+                j++;
+                while (line[j] == ' ') j++;
+                if (line[j] == '"') {
+                    j++;
+                    for (k = j; line[k] && line[k] != '"'; k++) line[k] = 'X';
+                } else {
+                    for (k = j; line[k] && line[k] != '\'' && line[k] != ' ' && line[k] != '\r' && line[k] != '\n'; k++)
+                        line[k] = 'X';
+                }
+                i = k;
+            }
+        }
     }
 
     /* 2. any standalone 5x5 dashed key anywhere in the line */
@@ -267,6 +310,16 @@ void format_summary(const SetupLogSummary *s, char *out, size_t cap)
             "                    so it cannot say WHY the package failed.\n", NULL, NULL);
     }
 
+    if (s->msi_actions_ok + s->msi_actions_skipped + s->msi_actions_failed > 0) {
+        char a[24], b[24], c[24];
+        snprintf(a, sizeof a, "%d", s->msi_actions_ok);
+        snprintf(b, sizeof b, "%d", s->msi_actions_skipped);
+        snprintf(c, sizeof c, "%d", s->msi_actions_failed);
+        add(out, cap, &pos, "MSI actions logged: %s succeeded, ", a, NULL);
+        add(out, cap, &pos, "%s skipped, ", b, NULL);
+        add(out, cap, &pos, "%s failed", c, NULL);
+        add(out, cap, &pos, "%s\n", s->install_finalize_seen ? "" : "; InstallFinalize never reached the log", NULL);
+    }
     if (s->rollback)
         add(out, cap, &pos, "Rollback      : yes - everything installed during this run was removed again\n", NULL, NULL);
     if (s->benign_notes) {
@@ -281,4 +334,190 @@ void format_summary(const SetupLogSummary *s, char *out, size_t cap)
     } else if (s->failing_action[0]) {
         add(out, cap, &pos, "\nNext: send report.txt - the failing action above narrows the cause.\n", NULL, NULL);
     }
+}
+
+/* ===================== verbose MSI log (msiexec /l*vx) ===================== */
+
+static int ci_contains(const char *hay, const char *lower_needle)
+{
+    size_t n = strlen(lower_needle);
+    for (; *hay; hay++)
+        if (ci_match(hay, lower_needle)) return (int)(n > 0);
+    return 0;
+}
+
+static void append_line(char *dst, size_t cap, const char *line)
+{
+    size_t have = strlen(dst), n = strlen(line);
+    if (have + n + 2 >= cap) return;
+    memcpy(dst + have, line, n);
+    dst[have + n] = '\n';
+    dst[have + n + 1] = '\0';
+}
+
+int analyze_msi_log(const char *path, MsiLogSummary *m)
+{
+    enum { RING = 12, LW = 200 };
+    static char ring[RING][LW];
+    static char raw[LINEBUF];
+    char *file;
+    long size, i, n_in;
+    int  ring_pos = 0, ring_n = 0, problem_seen = 0, k;
+    FILE *f;
+    char *line, *next;
+
+    memset(m, 0, sizeof *m);
+    m->final_status = -1;
+    f = fopen(path, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END); size = ftell(f); fseek(f, 0, SEEK_SET);
+    if (size < 0 || size > 64L * 1024 * 1024) { fclose(f); return 0; }
+    file = (char *)malloc((size_t)size + 1);
+    if (!file) { fclose(f); return 0; }
+    n_in = (long)fread(file, 1, (size_t)size, f);
+    fclose(f);
+    /* tolerate UTF-16 logs: drop NUL bytes and the BOM (content is ASCII anyway) */
+    for (i = 0, size = 0; i < n_in; i++)
+        if (file[i] != '\0' && !((unsigned char)file[i] == 0xFF && i + 1 < n_in && (unsigned char)file[i + 1] == 0xFE))
+            file[size++] = file[i];
+    file[size] = '\0';
+    m->opened = 1;
+
+    for (line = file; line && *line; line = next) {
+        char *eol = strchr(line, '\n');
+        size_t n;
+        next = eol ? eol + 1 : NULL;
+        n = eol ? (size_t)(eol - line) : strlen(line);
+        if (n >= sizeof raw) n = sizeof raw - 1;
+        memcpy(raw, line, n); raw[n] = '\0';
+        rtrim(raw);
+
+        if (strstr(raw, "Action ended ")) {
+            if (strstr(raw, "Return value 1.")) m->actions_ok++;
+            if (strstr(raw, ": InstallFinalize.")) m->install_finalize_seen = 1;
+        }
+        {   const char *st = strstr(raw, "Installation success or error status: ");
+            if (st) m->final_status = strtol(st + LEN("Installation success or error status: "), NULL, 10); }
+
+        if (!m->failing_action[0] && strstr(raw, "Action ended ") && strstr(raw, "Return value 3")) {
+            const char *p = strstr(raw, "Action ended ") + LEN("Action ended ");
+            const char *name = p;
+            const char *end;
+            size_t len;
+            while (*name && !(name[0] == ':' && name[1] == ' ')) name++;
+            if (*name) {
+                name += 2;
+                end = strstr(name, ". Return value 3");
+                len = end ? (size_t)(end - name) : strlen(name);
+                if (len >= sizeof m->failing_action) len = sizeof m->failing_action - 1;
+                memcpy(m->failing_action, name, len);
+                m->failing_action[len] = '\0';
+                m->actions_failed++;
+                problem_seen = 1;
+            }
+        } else if (strstr(raw, "Return value 3")) {
+            m->actions_failed++;
+        }
+        if (!m->custom_action_error[0] && ci_contains(raw, "actual error code")) {
+            put(m->custom_action_error, sizeof m->custom_action_error, raw);
+            problem_seen = 1;
+        }
+        if (!m->error_line[0]) {
+            const char *e = strstr(raw, "Error ");
+            if (e && isdigit((unsigned char)e[6]) && isdigit((unsigned char)e[7]) && isdigit((unsigned char)e[8])) {
+                put(m->error_line, sizeof m->error_line, raw);
+                problem_seen = 1;
+            }
+        }
+
+        /* remember the most recent lines (ring buffer) */
+        put(ring[ring_pos], LW, raw);
+        ring_pos = (ring_pos + 1) % RING;
+        if (ring_n < RING) ring_n++;
+        if (problem_seen && !m->context[0]) {
+            for (k = 0; k < ring_n; k++) {
+                int idx = (ring_pos - ring_n + k + 2 * RING) % RING;
+                if (k >= ring_n - 10) append_line(m->context, sizeof m->context, ring[idx]);
+            }
+        }
+    }
+    for (k = 0; k < ring_n; k++)
+        append_line(m->tail, sizeof m->tail, ring[(ring_pos - ring_n + k + 2 * RING) % RING]);
+    free(file);
+    return 1;
+}
+
+void format_msi_summary(const MsiLogSummary *m, char *out, size_t cap)
+{
+    size_t pos = 0;
+    char a[32], b[32];
+    if (!cap) return;
+    out[0] = '\0';
+    if (!m->opened) { add(out, cap, &pos, "Verbose MSI log could not be read.\n", NULL, NULL); return; }
+
+    snprintf(a, sizeof a, "%d", m->actions_ok);
+    snprintf(b, sizeof b, "%d", m->actions_failed);
+    add(out, cap, &pos, "Verbose MSI log: %s actions succeeded, ", a, NULL);
+    add(out, cap, &pos, "%s failed\n", b, NULL);
+    if (m->final_status >= 0) {
+        snprintf(a, sizeof a, "%ld", m->final_status);
+        add(out, cap, &pos, "Final status   : %s", a, NULL);
+        add(out, cap, &pos, " (%s)\n", explain_msi_error(m->final_status), NULL);
+    }
+    if (m->failing_action[0])      add(out, cap, &pos, "FAILING ACTION  : %s\n", m->failing_action, NULL);
+    if (m->custom_action_error[0]) add(out, cap, &pos, "CUSTOM ACTION   : %s\n", m->custom_action_error, NULL);
+    if (m->error_line[0])          add(out, cap, &pos, "ERROR LINE      : %s\n", m->error_line, NULL);
+    if (!m->failing_action[0] && !m->custom_action_error[0] && !m->error_line[0])
+        add(out, cap, &pos, "No failing action pattern found - see the last lines below.\n", NULL, NULL);
+    if (m->context[0]) add(out, cap, &pos, "--- lines leading up to the first problem ---\n%s", m->context, NULL);
+    add(out, cap, &pos, "--- last lines of the log ---\n%s", m->tail, NULL);
+}
+
+/* ===================== captured command-line helpers ===================== */
+
+/* position of " NAME=" (or start of string) as a whole word, or NULL */
+static char *find_property(char *cmd, const char *name)
+{
+    char pat[96];
+    char *p = cmd;
+    size_t pl;
+    snprintf(pat, sizeof pat, "%s=", name);
+    pl = strlen(pat);
+    while ((p = strstr(p, pat)) != NULL) {
+        if (p == cmd || p[-1] == ' ') return p;
+        p += pl;
+    }
+    return NULL;
+}
+
+void cmdline_strip_property(char *cmd, const char *name)
+{
+    char *p = find_property(cmd, name);
+    char *q;
+    if (!p) return;
+    q = p + strlen(name) + 1;
+    if (*q == '"') {
+        q++;
+        while (*q && *q != '"') q++;
+        if (*q == '"') q++;
+    } else {
+        while (*q && *q != ' ') q++;
+    }
+    while (*q == ' ') q++;
+    memmove(p, q, strlen(q) + 1);
+}
+
+int cmdline_get_quoted(const char *cmd, const char *name, char *out, size_t cap)
+{
+    char *p = find_property((char *)cmd, name);   /* read-only use */
+    size_t n = 0;
+    if (!p) return 0;
+    p += strlen(name) + 1;
+    if (*p != '"') return 0;
+    p++;
+    while (p[n] && p[n] != '"') n++;
+    if (n >= cap) n = cap - 1;
+    memcpy(out, p, n);
+    out[n] = '\0';
+    return 1;
 }
